@@ -131,3 +131,21 @@ func TestFailingJWKSKeepsCachedKeys(t *testing.T) {
 		t.Fatalf("stale key during outage: got %d", code)
 	}
 }
+
+func TestTokenWithoutExpRejected(t *testing.T) {
+	resetCache()
+	f := newFakeLogto(t)
+	tok := jwt.NewWithClaims(jwt.SigningMethodES384, jwt.MapClaims{
+		"sub": "user-1",
+		"iss": f.srv.URL + "/oidc",
+		"aud": testAudience,
+	})
+	tok.Header["kid"] = "k1"
+	s, err := tok.SignedString(f.key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if code := call(t, handlerFor(f), s); code != http.StatusUnauthorized {
+		t.Fatalf("token without exp: got %d, want %d", code, http.StatusUnauthorized)
+	}
+}

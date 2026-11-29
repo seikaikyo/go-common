@@ -65,6 +65,8 @@ func RequireJWT(cfg JWTConfig) func(http.Handler) http.Handler {
 			parseOpts := []jwt.ParserOption{
 				jwt.WithAudience(cfg.LogtoAPIResource),
 				jwt.WithIssuer(expectedIssuer),
+				// golang-jwt treats exp as optional; a token without it would never expire.
+				jwt.WithExpirationRequired(),
 			}
 
 			token, err := jwt.Parse(tokenStr, func(t *jwt.Token) (any, error) {
