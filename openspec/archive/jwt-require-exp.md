@@ -1,7 +1,7 @@
 ---
 title: JWT 驗證要求 exp，沒有到期時間的權杖一律拒絕
 type: fix
-status: in-progress
+status: completed
 created: 2026-11-29
 ---
 
