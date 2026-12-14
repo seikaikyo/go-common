@@ -6,9 +6,9 @@ toolchain go1.26.11
 
 require (
 	github.com/go-chi/cors v1.2.2
-	github.com/go-chi/httprate v0.15.0
+	github.com/go-chi/httprate v0.16.1
 	github.com/goburrow/modbus v0.1.0
-	github.com/golang-jwt/jwt/v5 v5.3.1
+	github.com/golang-jwt/jwt/v5 v5.4.0
 )
 
 require (
