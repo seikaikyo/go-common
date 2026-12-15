@@ -2,7 +2,7 @@ module github.com/seikaikyo/go-common
 
 go 1.26.1
 
-toolchain go1.26.11
+toolchain go1.26.12
 
 require (
 	github.com/go-chi/cors v1.2.2
@@ -13,7 +13,6 @@ require (
 
 require (
 	github.com/goburrow/serial v0.1.0 // indirect
-	github.com/klauspost/cpuid/v2 v2.4.2 // indirect
-	github.com/zeebo/xxh3 v1.0.2 // indirect
+	github.com/zeebo/xxh3 v1.2.1 // indirect
 	golang.org/x/sys v0.51.0 // indirect
 )
