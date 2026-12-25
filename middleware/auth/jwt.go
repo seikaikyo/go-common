@@ -9,6 +9,7 @@ import (
 	"crypto/rsa"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -80,63 +81,85 @@ func cacheFor(jwksURL string) *jwksCache {
 	return c
 }
 
-// RequireJWT validates Logto-issued JWT tokens (ES384 on Logto Cloud, RS256 self-hosted).
+// RequireJWT validates Logto-issued JWT tokens (ES384 on Logto Cloud, RS256
+// self-hosted) and answers 401 when the request carries no valid one.
 func RequireJWT(cfg JWTConfig) func(http.Handler) http.Handler {
-	jwksURL := strings.TrimRight(cfg.LogtoEndpoint, "/") + "/oidc/jwks"
-	cache := cacheFor(jwksURL)
-	expectedIssuer := strings.TrimRight(cfg.LogtoEndpoint, "/") + "/oidc"
-
+	verify := verifier(cfg)
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			authHeader := r.Header.Get("Authorization")
-			if !strings.HasPrefix(authHeader, "Bearer ") {
-				response.Err(w, http.StatusUnauthorized, "missing or invalid Authorization header")
+			sub, err := verify(r)
+			if err != nil {
+				response.Err(w, http.StatusUnauthorized, err.Error())
 				return
 			}
-			tokenStr := strings.TrimPrefix(authHeader, "Bearer ")
-
-			parseOpts := []jwt.ParserOption{
-				jwt.WithAudience(cfg.LogtoAPIResource),
-				jwt.WithIssuer(expectedIssuer),
-				// golang-jwt treats exp as optional; a token without it would never expire.
-				jwt.WithExpirationRequired(),
-			}
-
-			token, err := jwt.Parse(tokenStr, func(t *jwt.Token) (any, error) {
-				switch t.Method.(type) {
-				case *jwt.SigningMethodRSA, *jwt.SigningMethodECDSA:
-					// Logto Cloud signs with ES384 (EC P-384); self-hosted Logto may use RS256.
-					// Accept both so this middleware works against either deployment.
-				default:
-					return nil, fmt.Errorf("unexpected signing method: %v", t.Header["alg"])
-				}
-				kid, _ := t.Header["kid"].(string)
-				return cache.getKey(jwksURL, kid)
-			}, parseOpts...)
-			// No refetch-and-retry here: an unknown kid already triggers a refetch
-			// inside getKey, and refetching on any failure let every bad token
-			// cost a request to Logto.
-
-			if err != nil || !token.Valid {
-				response.Err(w, http.StatusUnauthorized, "invalid token")
-				return
-			}
-
-			claims, ok := token.Claims.(jwt.MapClaims)
-			if !ok {
-				response.Err(w, http.StatusUnauthorized, "invalid claims")
-				return
-			}
-
-			sub, _ := claims["sub"].(string)
-			if sub == "" {
-				response.Err(w, http.StatusUnauthorized, "missing sub claim")
-				return
-			}
-
-			ctx := context.WithValue(r.Context(), UserIDKey, sub)
-			next.ServeHTTP(w, r.WithContext(ctx))
+			next.ServeHTTP(w, withUserID(r, sub))
 		})
+	}
+}
+
+// OptionalJWT accepts the same tokens as RequireJWT but lets every request
+// through: without a valid token the request is anonymous and GetUserID
+// returns "".
+func OptionalJWT(cfg JWTConfig) func(http.Handler) http.Handler {
+	verify := verifier(cfg)
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if sub, err := verify(r); err == nil {
+				r = withUserID(r, sub)
+			}
+			next.ServeHTTP(w, r)
+		})
+	}
+}
+
+func withUserID(r *http.Request, sub string) *http.Request {
+	return r.WithContext(context.WithValue(r.Context(), UserIDKey, sub))
+}
+
+// verifier returns a function that reads the subject from a request's bearer
+// token. Its errors are safe to send to the client.
+func verifier(cfg JWTConfig) func(*http.Request) (string, error) {
+	jwksURL := strings.TrimRight(cfg.LogtoEndpoint, "/") + "/oidc/jwks"
+	cache := cacheFor(jwksURL)
+	parseOpts := []jwt.ParserOption{
+		jwt.WithAudience(cfg.LogtoAPIResource),
+		jwt.WithIssuer(strings.TrimRight(cfg.LogtoEndpoint, "/") + "/oidc"),
+		// golang-jwt treats exp as optional; a token without it would never expire.
+		jwt.WithExpirationRequired(),
+	}
+	keyFunc := func(t *jwt.Token) (any, error) {
+		switch t.Method.(type) {
+		case *jwt.SigningMethodRSA, *jwt.SigningMethodECDSA:
+			// Logto Cloud signs with ES384 (EC P-384); self-hosted Logto may use RS256.
+			// Accept both so this middleware works against either deployment.
+		default:
+			return nil, fmt.Errorf("unexpected signing method: %v", t.Header["alg"])
+		}
+		kid, _ := t.Header["kid"].(string)
+		return cache.getKey(jwksURL, kid)
+	}
+
+	return func(r *http.Request) (string, error) {
+		tokenStr, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+		if !ok {
+			return "", errors.New("missing or invalid Authorization header")
+		}
+		// No refetch-and-retry here: an unknown kid already triggers a refetch
+		// inside getKey, and refetching on any failure let every bad token
+		// cost a request to Logto.
+		token, err := jwt.Parse(tokenStr, keyFunc, parseOpts...)
+		if err != nil || !token.Valid {
+			return "", errors.New("invalid token")
+		}
+		claims, ok := token.Claims.(jwt.MapClaims)
+		if !ok {
+			return "", errors.New("invalid claims")
+		}
+		sub, _ := claims["sub"].(string)
+		if sub == "" {
+			return "", errors.New("missing sub claim")
+		}
+		return sub, nil
 	}
 }
 
