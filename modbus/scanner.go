@@ -5,6 +5,7 @@
 package modbus
 
 import (
+	"context"
 	"encoding/binary"
 	"fmt"
 	"log/slog"
@@ -36,14 +37,14 @@ type ScanRequest struct {
 
 	// Common fields
 	UnitID           uint8    `json:"unit_id"`
-	ScanTypes        []string `json:"scan_types"`         // holding, input, coil, discrete
+	ScanTypes        []string `json:"scan_types"` // holding, input, coil, discrete
 	AddressStart     uint16   `json:"address_start"`
 	AddressEnd       uint16   `json:"address_end"`
 	BatchSize        uint16   `json:"batch_size"`
-	Samples          int      `json:"samples"`            // multi-sample count
+	Samples          int      `json:"samples"` // multi-sample count
 	SampleIntervalMs int      `json:"sample_interval_ms"`
 	TimeoutMs        int      `json:"timeout_ms"`
-	DelayMs          int      `json:"delay_ms"`           // delay between batches
+	DelayMs          int      `json:"delay_ms"` // delay between batches
 }
 
 // ApplyDefaults fills zero-value fields with sensible defaults.
@@ -114,6 +115,9 @@ type ScanSummary struct {
 	Responsive   int `json:"responsive"`
 	Dynamic      int `json:"dynamic"`
 	Static       int `json:"static"`
+	// FailedBatches counts reads that returned an error, so a device that
+	// answers nothing can be told apart from a dropped connection.
+	FailedBatches int `json:"failed_batches"`
 }
 
 // ClientConn wraps a modbus.Client with its closer and device label.
@@ -166,6 +170,11 @@ func NewClient(req ScanRequest) (*ClientConn, error) {
 
 // Scan runs a full scan against a Modbus device (TCP or RTU).
 func Scan(req ScanRequest) (*ScanResult, error) {
+	return ScanContext(context.Background(), req)
+}
+
+// ScanContext is Scan with a context that can stop it between reads.
+func ScanContext(ctx context.Context, req ScanRequest) (*ScanResult, error) {
 	req.ApplyDefaults()
 	start := time.Now()
 
@@ -178,23 +187,32 @@ func Scan(req ScanRequest) (*ScanResult, error) {
 	client := conn.Client
 
 	var allRaw []RawRegister
-	totalScanned := 0
+	totalScanned, failedBatches := 0, 0
 
 	for _, scanType := range req.ScanTypes {
-		raws, scanned := scanRegisters(client, scanType, req.AddressStart, req.AddressEnd, req.BatchSize, req.DelayMs)
+		raws, scanned, failed, err := scanRegisters(ctx, client, scanType, req.AddressStart, req.AddressEnd, req.BatchSize, req.DelayMs)
+		if err != nil {
+			return nil, err
+		}
 		allRaw = append(allRaw, raws...)
 		totalScanned += scanned
+		failedBatches += failed
 		slog.Info("scan phase complete",
 			"type", scanType,
 			"responsive", len(raws),
 			"scanned", scanned,
+			"failed_batches", failed,
 		)
 	}
 
 	if req.Samples > 1 && len(allRaw) > 0 {
 		for s := 1; s < req.Samples; s++ {
-			time.Sleep(time.Duration(req.SampleIntervalMs) * time.Millisecond)
-			resample(client, allRaw, req.DelayMs)
+			if err := sleep(ctx, req.SampleIntervalMs); err != nil {
+				return nil, err
+			}
+			if err := resample(ctx, client, allRaw, req.DelayMs); err != nil {
+				return nil, err
+			}
 			slog.Info("resample complete", "sample", s+1, "of", req.Samples)
 		}
 	}
@@ -216,60 +234,98 @@ func Scan(req ScanRequest) (*ScanResult, error) {
 		UnitID:     req.UnitID,
 		DurationMs: time.Since(start).Milliseconds(),
 		Summary: ScanSummary{
-			TotalScanned: totalScanned,
-			Responsive:   len(analyzed),
-			Dynamic:      dynamic,
-			Static:       static,
+			TotalScanned:  totalScanned,
+			Responsive:    len(analyzed),
+			Dynamic:       dynamic,
+			Static:        static,
+			FailedBatches: failedBatches,
 		},
 		Registers: analyzed,
 	}, nil
 }
 
-func scanRegisters(client modbus.Client, regType string, start, end, batchSize uint16, delayMs int) ([]RawRegister, int) {
-	var results []RawRegister
-	scanned := 0
+// Largest reads the Modbus application protocol allows per request.
+const (
+	maxRegistersPerRead = 125
+	maxBitsPerRead      = 2000
+)
 
-	for addr := start; addr <= end; {
-		count := batchSize
-		if addr+count-1 > end {
-			count = end - addr + 1
-		}
+func isBitType(regType string) bool {
+	return regType == "coil" || regType == "discrete"
+}
 
-		data, err := ReadBatch(client, regType, addr, count)
-		scanned += int(count)
+// decode turns a read response into one value per point.
+func decode(regType string, data []byte, count int) []uint16 {
+	values := BytesToUint16(data)
+	if isBitType(regType) {
+		values = BitsToUint16(data, count)
+	}
+	return values[:min(len(values), count)]
+}
 
-		if err == nil && len(data) > 0 {
-			values := BytesToUint16(data)
-			for i, v := range values {
+func sleep(ctx context.Context, ms int) error {
+	if ms <= 0 {
+		return ctx.Err()
+	}
+	t := time.NewTimer(time.Duration(ms) * time.Millisecond)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-t.C:
+		return nil
+	}
+}
+
+func scanRegisters(ctx context.Context, client modbus.Client, regType string, start, end, batchSize uint16, delayMs int) (results []RawRegister, scanned, failed int, err error) {
+	batch := min(int(batchSize), maxRegistersPerRead)
+	if isBitType(regType) {
+		batch = min(int(batchSize), maxBitsPerRead)
+	}
+
+	// int, not uint16: a scan ending at 65535 would wrap back to 0.
+	for addr := int(start); addr <= int(end); addr += batch {
+		count := min(batch, int(end)-addr+1)
+
+		data, readErr := ReadBatch(client, regType, uint16(addr), uint16(count))
+		scanned += count
+		if readErr != nil {
+			failed++
+		} else {
+			for i, v := range decode(regType, data, count) {
 				results = append(results, RawRegister{
-					Address:   addr + uint16(i),
+					Address:   uint16(addr + i),
 					Type:      regType,
 					RawValues: []uint16{v},
 				})
 			}
 		}
 
-		addr += count
-		if delayMs > 0 {
-			time.Sleep(time.Duration(delayMs) * time.Millisecond)
+		if err := sleep(ctx, delayMs); err != nil {
+			return nil, scanned, failed, err
 		}
 	}
 
-	return results, scanned
+	return results, scanned, failed, nil
 }
 
-func resample(client modbus.Client, registers []RawRegister, delayMs int) {
+func resample(ctx context.Context, client modbus.Client, registers []RawRegister, delayMs int) error {
 	for i := range registers {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		reg := &registers[i]
 		data, err := ReadBatch(client, reg.Type, reg.Address, 1)
-		if err == nil && len(data) >= 2 {
-			val := binary.BigEndian.Uint16(data[:2])
-			reg.RawValues = append(reg.RawValues, val)
+		if err == nil {
+			reg.RawValues = append(reg.RawValues, decode(reg.Type, data, 1)...)
 		}
-		if delayMs > 0 && i%50 == 49 {
-			time.Sleep(time.Duration(delayMs) * time.Millisecond)
+		if i%50 == 49 {
+			if err := sleep(ctx, delayMs); err != nil {
+				return err
+			}
 		}
 	}
+	return nil
 }
 
 // ReadBatch reads a batch of registers by type.
@@ -294,6 +350,16 @@ func BytesToUint16(data []byte) []uint16 {
 	values := make([]uint16, n)
 	for i := 0; i < n; i++ {
 		values[i] = binary.BigEndian.Uint16(data[i*2 : i*2+2])
+	}
+	return values
+}
+
+// BitsToUint16 unpacks a coil or discrete input response, lowest bit first,
+// into one 0 or 1 per point.
+func BitsToUint16(data []byte, count int) []uint16 {
+	values := make([]uint16, min(count, len(data)*8))
+	for i := range values {
+		values[i] = uint16(data[i/8] >> (i % 8) & 1)
 	}
 	return values
 }

@@ -30,18 +30,24 @@ type Guess struct {
 	Reason   string `json:"reason"`
 }
 
+// point identifies a register: holding 1 and input 1 are different registers.
+type point struct {
+	regType string
+	addr    int
+}
+
 // Analyze takes raw scan data and produces analyzed registers.
 func Analyze(raws []RawRegister) []AnalyzedRegister {
-	addrMap := make(map[uint16]int)
+	index := make(map[point]int)
 	for i, r := range raws {
-		addrMap[r.Address] = i
+		index[point{r.Type, int(r.Address)}] = i
 	}
 
 	analyzed := make([]AnalyzedRegister, 0, len(raws))
-	skipNext := make(map[uint16]bool)
+	skipNext := make(map[point]bool)
 
 	for _, raw := range raws {
-		if skipNext[raw.Address] {
+		if skipNext[point{raw.Type, int(raw.Address)}] {
 			continue
 		}
 
@@ -54,10 +60,10 @@ func Analyze(raws []RawRegister) []AnalyzedRegister {
 		a.ValueRange = calcRange(raw.RawValues)
 		a.IsDynamic = isDynamic(raw.RawValues)
 
-		nextAddr := raw.Address + 1
-		if nextIdx, ok := addrMap[nextAddr]; ok && raw.Type == "holding" || raw.Type == "input" {
+		next := point{raw.Type, int(raw.Address) + 1}
+		if nextIdx, ok := index[next]; ok && !isBitType(raw.Type) {
 			if tryFloat32Pair(&a, raw, raws[nextIdx]) {
-				skipNext[nextAddr] = true
+				skipNext[next] = true
 			}
 		}
 
