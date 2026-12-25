@@ -1,7 +1,7 @@
 ---
 title: JWKS 重抓加上頻率上限，驗不過的權杖不再觸發重抓
 type: fix
-status: implemented
+status: completed
 created: 2026-10-26
 ---
 
