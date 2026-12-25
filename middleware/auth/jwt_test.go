@@ -1,7 +1,6 @@
 package auth
 
 import (
-	"crypto"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -68,11 +67,9 @@ func (f *fakeLogto) token(t *testing.T, kid string) string {
 }
 
 func resetCache() {
-	cache.mu.Lock()
-	defer cache.mu.Unlock()
-	cache.keys = make(map[string]crypto.PublicKey)
-	cache.fetched = time.Time{}
-	cache.attempted = time.Time{}
+	cachesMu.Lock()
+	defer cachesMu.Unlock()
+	caches = make(map[string]*jwksCache)
 }
 
 func call(t *testing.T, h http.Handler, bearer string) int {
@@ -122,6 +119,7 @@ func TestFailingJWKSKeepsCachedKeys(t *testing.T) {
 		t.Fatalf("warm-up: got %d", code)
 	}
 	// Cache expired and Logto now failing: the held key must still verify.
+	cache := cacheFor(f.srv.URL + "/oidc/jwks")
 	cache.mu.Lock()
 	cache.fetched = time.Now().Add(-2 * time.Hour)
 	cache.attempted = time.Time{}

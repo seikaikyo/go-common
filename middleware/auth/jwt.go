@@ -10,6 +10,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"io"
 	"log/slog"
 	"math/big"
 	"net/http"
@@ -31,26 +32,58 @@ type JWTConfig struct {
 	LogtoAPIResource string
 }
 
+// jwksCache holds the keys of one JWKS endpoint. The mutex covers only the
+// fields; requests to the endpoint run without it.
 type jwksCache struct {
-	mu        sync.RWMutex
+	mu        sync.Mutex
 	keys      map[string]crypto.PublicKey
 	fetched   time.Time
 	attempted time.Time
-	ttl       time.Duration
+	refresh   *jwksRefresh // nil when no request is in flight
 }
 
-// jwksMinRefetch caps JWKS requests to one per interval, whatever the tokens
-// presented (unknown kid, expired cache or a failing Logto).
-const jwksMinRefetch = time.Minute
+// jwksRefresh is one request to the endpoint, shared by every caller that
+// needs its result. err is set before done is closed.
+type jwksRefresh struct {
+	done chan struct{}
+	err  error
+}
 
-var cache = &jwksCache{
-	keys: make(map[string]crypto.PublicKey),
-	ttl:  1 * time.Hour,
+const (
+	jwksTTL = time.Hour
+	// jwksMaxStale is how old a held key may be and still be used without
+	// waiting for the refresh it triggers.
+	jwksMaxStale = 2 * jwksTTL
+	// jwksMinRefetch caps JWKS requests to one per interval, whatever the
+	// tokens presented (unknown kid, expired cache or a failing Logto).
+	jwksMinRefetch = time.Minute
+	jwksMaxBytes   = 1 << 20
+)
+
+var jwksClient = &http.Client{Timeout: 10 * time.Second}
+
+var (
+	cachesMu sync.Mutex
+	caches   = make(map[string]*jwksCache)
+)
+
+// cacheFor returns the cache of one endpoint, so two endpoints in the same
+// process never share keys.
+func cacheFor(jwksURL string) *jwksCache {
+	cachesMu.Lock()
+	defer cachesMu.Unlock()
+	c, ok := caches[jwksURL]
+	if !ok {
+		c = &jwksCache{}
+		caches[jwksURL] = c
+	}
+	return c
 }
 
 // RequireJWT validates Logto-issued JWT tokens (ES384 on Logto Cloud, RS256 self-hosted).
 func RequireJWT(cfg JWTConfig) func(http.Handler) http.Handler {
 	jwksURL := strings.TrimRight(cfg.LogtoEndpoint, "/") + "/oidc/jwks"
+	cache := cacheFor(jwksURL)
 	expectedIssuer := strings.TrimRight(cfg.LogtoEndpoint, "/") + "/oidc"
 
 	return func(next http.Handler) http.Handler {
@@ -78,7 +111,7 @@ func RequireJWT(cfg JWTConfig) func(http.Handler) http.Handler {
 					return nil, fmt.Errorf("unexpected signing method: %v", t.Header["alg"])
 				}
 				kid, _ := t.Header["kid"].(string)
-				return getKey(jwksURL, kid)
+				return cache.getKey(jwksURL, kid)
 			}, parseOpts...)
 			// No refetch-and-retry here: an unknown kid already triggers a refetch
 			// inside getKey, and refetching on any failure let every bad token
@@ -113,14 +146,58 @@ func GetUserID(ctx context.Context) string {
 	return id
 }
 
-func getKey(jwksURL, kid string) (crypto.PublicKey, error) {
-	cache.mu.RLock()
-	if key, ok := cache.keys[kid]; ok && time.Since(cache.fetched) < cache.ttl {
-		cache.mu.RUnlock()
+func (c *jwksCache) getKey(jwksURL, kid string) (crypto.PublicKey, error) {
+	c.mu.Lock()
+	key, held := c.keys[kid]
+	age := time.Since(c.fetched)
+	if held && age < jwksTTL {
+		c.mu.Unlock()
 		return key, nil
 	}
-	cache.mu.RUnlock()
-	return fetchJWKS(jwksURL, kid)
+	if c.refresh == nil && time.Since(c.attempted) >= jwksMinRefetch {
+		c.attempted = time.Now()
+		c.refresh = &jwksRefresh{done: make(chan struct{})}
+		go c.runRefresh(jwksURL, c.refresh)
+	}
+	refresh := c.refresh
+	c.mu.Unlock()
+
+	notFound := fmt.Errorf("kid %q not found in JWKS", kid)
+	if refresh == nil || (held && age < jwksMaxStale) {
+		if held {
+			return key, nil
+		}
+		return nil, notFound
+	}
+
+	<-refresh.done
+	// A failed refresh leaves the held keys in place, so users stay logged in
+	// while the endpoint is down.
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if key, ok := c.keys[kid]; ok {
+		return key, nil
+	}
+	if refresh.err != nil {
+		return nil, refresh.err
+	}
+	return nil, notFound
+}
+
+func (c *jwksCache) runRefresh(jwksURL string, r *jwksRefresh) {
+	keys, err := fetchJWKS(jwksURL)
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if err == nil {
+		c.keys = keys
+		c.fetched = time.Now()
+	} else {
+		slog.Warn("JWKS refresh failed", "error", err)
+	}
+	r.err = err
+	c.refresh = nil
+	close(r.done)
 }
 
 type jwksResponse struct {
@@ -137,39 +214,19 @@ type jwkKey struct {
 	Y   string `json:"y"`
 }
 
-func fetchJWKS(jwksURL, kid string) (crypto.PublicKey, error) {
-	cache.mu.Lock()
-	defer cache.mu.Unlock()
-
-	if key, ok := cache.keys[kid]; ok && time.Since(cache.fetched) < cache.ttl {
-		return key, nil
-	}
-	// Within the refetch interval, or when the fetch fails, keep using the
-	// keys already held rather than locking every user out.
-	stale := func(cause error) (crypto.PublicKey, error) {
-		if key, ok := cache.keys[kid]; ok {
-			return key, nil
-		}
-		return nil, cause
-	}
-	if time.Since(cache.attempted) < jwksMinRefetch {
-		return stale(fmt.Errorf("kid %q not found in JWKS", kid))
-	}
-	cache.attempted = time.Now()
-
-	client := &http.Client{Timeout: 10 * time.Second}
-	resp, err := client.Get(jwksURL)
+func fetchJWKS(jwksURL string) (map[string]crypto.PublicKey, error) {
+	resp, err := jwksClient.Get(jwksURL)
 	if err != nil {
-		return stale(fmt.Errorf("fetch JWKS: %w", err))
+		return nil, fmt.Errorf("fetch JWKS: %w", err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return stale(fmt.Errorf("fetch JWKS: status %d", resp.StatusCode))
+		return nil, fmt.Errorf("fetch JWKS: status %d", resp.StatusCode)
 	}
 
 	var jwks jwksResponse
-	if err := json.NewDecoder(resp.Body).Decode(&jwks); err != nil {
-		return stale(fmt.Errorf("decode JWKS: %w", err))
+	if err := json.NewDecoder(io.LimitReader(resp.Body, jwksMaxBytes)).Decode(&jwks); err != nil {
+		return nil, fmt.Errorf("decode JWKS: %w", err)
 	}
 
 	newKeys := make(map[string]crypto.PublicKey)
@@ -194,17 +251,9 @@ func fetchJWKS(jwksURL, kid string) (crypto.PublicKey, error) {
 		newKeys[k.Kid] = pub
 	}
 	if len(newKeys) == 0 {
-		return stale(fmt.Errorf("JWKS has no usable keys"))
+		return nil, fmt.Errorf("JWKS has no usable keys")
 	}
-
-	cache.keys = newKeys
-	cache.fetched = time.Now()
-
-	key, ok := newKeys[kid]
-	if !ok {
-		return nil, fmt.Errorf("kid %q not found in JWKS", kid)
-	}
-	return key, nil
+	return newKeys, nil
 }
 
 func parseRSAKey(k jwkKey) (*rsa.PublicKey, error) {
